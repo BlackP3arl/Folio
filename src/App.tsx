@@ -9,10 +9,11 @@ import {
   SpreadMode,
 } from "./viewer";
 import { AnnotationEditorParamsType, AnnotationEditorType } from "pdfjs-dist";
-import { loadPdf, reorderPdf, thumbnailDataUrl, type PDFDocumentProxy } from "./pdf";
+import { loadPdf, copyPdfPages, thumbnailDataUrl, type PDFDocumentProxy } from "./pdf";
 import { contentKey, getRecent, MAX_RECENT_FILE_BYTES, onStoredDataCleared, removeRecent, saveRecent, updateLastPage } from "./recent";
 import { readPdfBlob, readPdfResponse } from "./pdfInput";
 import { FIT_SCALES, readView, writeView, type ReadingView } from "./session";
+import { readSetting, writeSetting } from "./preferences";
 import { DocumentTabBar } from "./DocumentTabBar";
 import { trackTitlebar } from "./titlebar";
 import type { DocumentTabs, OpenSource } from "./documentTabs";
@@ -181,25 +182,22 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
   const [loading, setLoading] = useState(false);
   const [page, setPage] = useState(1);
   const [textStatus, setTextStatus] = useState<string | null>(null);
-  const [scanLanguages, setScanLanguages] = useState(() => scanLanguagesFrom(localStorage.getItem("folio:scan-language")));
+  const [scanLanguages, setScanLanguages] = useState(() => scanLanguagesFrom(readSetting("folio:scan-language")));
   const [pageInput, setPageInput] = useState("1");
   const [numPages, setNumPages] = useState(0);
   const [scale, setScale] = useState(1);
-  const [wheelPaging, setWheelPaging] = useState(() => localStorage.getItem("folio:wheel-paging") === "1");
+  const [wheelPaging, setWheelPaging] = useState(() => readSetting("folio:wheel-paging") === "1");
   const wheelPagingRef = useRef(wheelPaging);
   wheelPagingRef.current = wheelPaging;
   const [rotation, setRotation] = useState(0);
-  const [sidebar, setSidebar] = useState(() => localStorage.getItem("folio:sidebar") !== "0" && window.innerWidth > 760);
+  const [sidebar, setSidebar] = useState(() => readSetting("folio:sidebar") !== "0" && window.innerWidth > 760);
   const [searchOpen, setSearchOpen] = useState(false);
   const [find, setFind] = useState<FindResult>({ current: 0, total: 0, state: null });
   const [theme, setTheme] = useState(document.documentElement.dataset.theme || "light");
-  const [spread, setSpread] = useState(() => localStorage.getItem("folio:spread") === "1");
+  const [spread, setSpread] = useState(() => readSetting("folio:spread") === "1");
   const spreadRef = useRef(spread);
   spreadRef.current = spread;
-  const [night, setNight] = useState(() => {
-    try { return localStorage.getItem("folio:night") === "1"; }
-    catch { return false; }
-  });
+  const [night, setNight] = useState(() => readSetting("folio:night") === "1");
   const [tool, setTool] = useState<Tool>("select");
   const [drawTool, setDrawTool] = useState<"Pen" | Shape>("Pen");
   const [colors, setColors] = useState<Partial<Record<Tool, string>>>({
@@ -211,6 +209,8 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
   colorsRef.current = colors;
   const pageRef = useRef(1);
   const [dirty, setDirty] = useState(false);
+  const editRevision = useRef(0);
+  const markDirty = useCallback(() => { editRevision.current++; setDirty(true); }, []);
   const [contentEditing, setContentEditing] = useState(false);
   const contentRef = useRef<ContentEditorHandle>(null);
   const nextSelection = useRef<NextSelection | null>(null);
@@ -459,10 +459,11 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
 
         // Markup is saved automatically; only documents Folio can't store count as having unsaved changes.
         (pdf.annotationStorage as { onSetModified: unknown }).onSetModified = () => {
-          if (docRef.current === next && !persistRef.current) setDirty(true);
+          if (docRef.current === next && !persistRef.current) markDirty();
         };
         (pdf.annotationStorage as { onResetModified: unknown }).onResetModified = () => {
-          if (docRef.current === next) setDirty(false);
+          // Serializing a subset or printout also resets pdf.js's flag. Only a full save clears ours.
+          if (docRef.current === next && exporting.current !== pdf) setDirty(false);
         };
 
         setDoc(next);
@@ -561,15 +562,26 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
       try {
         let file: { name: string; data: Uint8Array } | null;
         if (window.folioDesktop) {
-          file = await window.folioDesktop.fetchPdf(url);
+          // Closing the tab or opening something else stops the download in the desktop shell too,
+          // which otherwise keeps every other link waiting until it gives up.
+          const desktop = window.folioDesktop;
+          const request = crypto.randomUUID();
+          const stop = () => { void desktop.cancelFetchPdf(request).catch(() => {}); };
+          signal.addEventListener("abort", stop, { once: true });
+          try { file = await desktop.fetchPdf(url, request); }
+          finally { signal.removeEventListener("abort", stop); }
         } else {
           // The browser edition can only read links whose server allows cross-origin requests.
-          const transfer = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
-          const res = await fetch(url, { signal: transfer }).catch(() => {
+          // A minute to answer, and a minute for any pause after that: not a limit on the whole download.
+          const slow = new AbortController();
+          const answering = window.setTimeout(() => slow.abort(), 60_000);
+          const res = await fetch(url, { signal: AbortSignal.any([signal, slow.signal]) }).catch(() => {
             throw new Error(`Couldn't download from ${host}. The site may not allow it.`);
-          });
-          const data = await readPdfResponse(res, transfer);
-          const name = decodeURIComponent(new URL(res.url || url).pathname.split("/").filter(Boolean).pop() || host);
+          }).finally(() => window.clearTimeout(answering));
+          const data = await readPdfResponse(res, signal, undefined, 60_000);
+          const rawName = new URL(res.url || url).pathname.split("/").filter(Boolean).pop() || host;
+          let name = rawName;
+          try { name = decodeURIComponent(rawName); } catch {}
           file = { name: /\.pdf$/i.test(name) ? name : name + ".pdf", data };
         }
         if (signal.aborted) return;
@@ -628,7 +640,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
     const v = viewerRef.current!;
     const next = !spread;
     setSpread(next);
-    localStorage.setItem("folio:spread", next ? "1" : "0");
+    writeSetting("folio:spread", next ? "1" : "0");
     if (!v.pdfDocument) return;
     const value = v.currentScaleValue;
     v.spreadMode = next ? SpreadMode.ODD : SpreadMode.NONE;
@@ -797,10 +809,17 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
   useEffect(() => setContainer(containerRef.current), []);
   // Panels and focus mode change the space the page has: re-fit "auto"/"fit" zoom once they finish sliding.
   useEffect(() => {
-    const timer = window.setTimeout(() => {
+    const refit = () => {
       const v = viewerRef.current;
-      if (v?.pdfDocument && FIT_SCALES.includes(v.currentScaleValue)) v.currentScaleValue = v.currentScaleValue;
-    }, 280);
+      if (!v?.pdfDocument || !FIT_SCALES.includes(v.currentScaleValue)) return;
+      // PDF.js hides the ink layer during a refit. Its pointer offsets are invalid until it is visible again.
+      if (containerRef.current?.querySelector(".annotationEditorLayer.inkEditing.drawing")) {
+        timer = window.setTimeout(refit, 280);
+        return;
+      }
+      v.currentScaleValue = v.currentScaleValue;
+    };
+    let timer = window.setTimeout(refit, 280);
     return () => window.clearTimeout(timer);
   }, [aiOpen, sidebar, sidebarTab, focus]);
   useEffect(() => {
@@ -838,7 +857,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
     return () => window.removeEventListener("pagehide", flush);
   }, []);
 
-  const currentBytes = async (doc = docRef.current, order = pageOrder) => {
+  const currentBytes = async (doc = docRef.current, pages = pageOrder) => {
     if (!doc || exporting.current === doc.pdf) return null;
     exporting.current = doc.pdf;
     const signal = opening.current!.signal;
@@ -854,7 +873,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
         keys.push(key);
       }
       const annotated = storage.size > 0;
-      if (order?.length) return { bytes: await reorderPdf(doc.pdf, order, signal, doc.password), annotated };
+      if (pages?.length) return { bytes: await copyPdfPages(doc.pdf, pages, signal, doc.password), annotated };
       return { bytes: annotated ? await doc.pdf.saveDocument() : await doc.pdf.getData(), annotated };
     } finally {
       for (const key of keys) storage.remove(key);
@@ -865,6 +884,20 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
   const copyName = pageOrder && doc ? doc.name.replace(/\.pdf$/i, "") + " (reordered).pdf" : doc?.name ?? "document.pdf";
   const saveBytes = (bytes: Uint8Array) => {
     saveBlob(pdfBlob(bytes), copyName.toLowerCase().endsWith(".pdf") ? copyName : `${copyName}.pdf`);
+  };
+
+  const exportPages = async (pages: number[]) => {
+    if (contentRef.current && !(await contentRef.current.finish())) return;
+    const source = docRef.current;
+    if (!source || (source.sourceId ?? source.id) !== (doc?.sourceId ?? doc?.id)) return;
+    try {
+      const copy = await currentBytes(source, pages);
+      if (docRef.current !== source) return;
+      if (!copy) { flash("Another export is in progress. Try again in a moment."); return; }
+      saveBlob(pdfBlob(copy.bytes), source.name.replace(/\.pdf$/i, "") + " (selected pages).pdf");
+    } catch {
+      if (docRef.current === source) flash("Couldn't export the selected pages.");
+    }
   };
 
   const exportNotes = async (format: "markdown" | "json") => {
@@ -889,12 +922,14 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
     const doc = docRef.current;
     if (!doc || savingCopy.current) return;
     savingCopy.current = true;
+    const revision = editRevision.current;
     try {
-      const copy = await currentBytes();
+      const copy = await currentBytes(doc, pageOrder);
       if (!copy || docRef.current !== doc) return;
       const name = doc.sourceId ? copyName.replace(/\.pdf$/i, "") + " (edited).pdf" : copyName;
       const blob = pdfBlob(copy.bytes);
       saveBlob(blob, /\.pdf$/i.test(name) ? name : name + ".pdf");
+      if (editRevision.current === revision) setDirty(false);
       const changes = changesForCopy(doc, copy.annotated, pageOrder);
       let historyMessage = "";
       if (changes.length && doc.historyAllowed && blob.size <= MAX_RECENT_FILE_BYTES) {
@@ -932,10 +967,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
       if (contentRef.current && !(await contentRef.current.finish())) return;
       const source = docRef.current;
       if (!source) return;
-      // Printing writes a snapshot, so preserve the unsaved marker after pdf.js serializes the edits.
-      const copy = await currentBytes(source).finally(() => {
-        if (dirty && docRef.current === source) setDirty(true);
-      });
+      const copy = await currentBytes(source);
       if (!copy || docRef.current !== source) return;
       if (!window.folioDesktop) { printPdfBytes(copy.bytes); return; }
       const snapshot = await loadPdf(copy.bytes, opening.current!.signal, source.password);
@@ -1031,7 +1063,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
 
   const setThemeTo = (next: "light" | "dark") => {
     document.documentElement.dataset.theme = next;
-    localStorage.setItem("folio:theme", next);
+    writeSetting("folio:theme", next);
     setTheme(next);
   };
 
@@ -1053,10 +1085,9 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
     return () => document.removeEventListener("fullscreenchange", onFs);
   }, []);
 
-  useEffect(() => localStorage.setItem("folio:sidebar", sidebar ? "1" : "0"), [sidebar]);
+  useEffect(() => { writeSetting("folio:sidebar", sidebar ? "1" : "0"); }, [sidebar]);
   const setNightTo = (next: boolean) => {
-    try { localStorage.setItem("folio:night", next ? "1" : "0"); }
-    catch { flash("PDF dark mode changed, but couldn't save the preference."); }
+    if (!writeSetting("folio:night", next ? "1" : "0")) flash("PDF dark mode changed, but couldn't save the preference.");
     setNight(next);
   };
 
@@ -1107,6 +1138,13 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
         return;
       }
       if (!docRef.current) return;
+      // A dialog owns the keyboard, and closes itself on Escape. The reader's shortcuts are swallowed
+      // rather than left to act on the document behind it (or to fall through to the browser's own).
+      if (dialog || pending || imageView) {
+        const key = e.key.toLowerCase();
+        if (mod && (["f", "s", "p", "=", "+", "-", "0", "\\"].includes(key) || (!typing && (key === "z" || key === "y")))) e.preventDefault();
+        return;
+      }
 
       if (mod && !typing && Number(viewerRef.current?.annotationEditorMode) === AnnotationEditorType.NONE
         && (e.key.toLowerCase() === "z" || e.key.toLowerCase() === "y")) {
@@ -1148,8 +1186,6 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
       } else if (e.key === "Escape") {
         if (highlightMenu) setHighlightMenu(null);
         else if (noteBox) setNoteBox(null);
-        // Each dialog's Modal closes itself on Escape (the changelog goes back to Settings); closing here too would override it.
-        else if (dialog) return;
         else if (searchOpen) setSearchOpen(false);
         else if (contentRef.current?.deselect()) return;
         else if (contentEditing || tool !== "select") void leaveEditMode();
@@ -1164,7 +1200,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
         rotate();
       } else {
         const t = TOOLS.find((t) => t.key.toLowerCase() === e.key.toLowerCase());
-        if (t && !dialog && !pending && !imageView) {
+        if (t) {
           if (focus && t.id !== "select") void toggleFocus();
           chooseTool(t.id);
         }
@@ -1360,6 +1396,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
             order={pageDraft?.order ?? null}
             onOrder={order => setPageDraft(order ? { order } : null)}
             onSaveOrder={download}
+              onExportPages={exportPages}
             onOpenCopy={pageDraft?.copy ? () => {
               tabs.open([{ kind: "bytes", name: copyName, data: pageDraft.copy!, password: doc.password }]);
             } : undefined}
@@ -1387,18 +1424,16 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
           <div ref={containerRef} className="viewer-container" tabIndex={-1}
             onInput={event => {
               // Form values live in the PDF until a copy is saved. Folio only auto-saves its own markup.
-              if ((event.target as HTMLElement).closest(".annotationLayer :is(input, textarea, select)")) setDirty(true);
+              if ((event.target as HTMLElement).closest(".annotationLayer :is(input, textarea, select)")) markDirty();
             }}>
             <div ref={innerRef} className="pdfViewer" />
           </div>
           {contentEditing && doc && <ContentEditor key={doc.pdf.loadingTask.docId} ref={contentRef} nextSelection={nextSelection} pdf={doc.pdf} viewer={viewerRef.current!} bus={busRef.current!}
             onDirty={setEditorDirty} snapshot={async () => {
               if (doc.password || await doc.pdf.getPermissions() || (await doc.pdf.getSignatures())?.length) throw new Error("Editing requires an unsigned, unencrypted PDF.");
-              try {
-                const copy = await currentBytes(doc, []);
-                if (!copy || docRef.current !== doc) throw new Error("The document changed. Try again.");
-                return copy.bytes;
-              } finally { if (dirty && docRef.current === doc) setDirty(true); }
+              const copy = await currentBytes(doc, []);
+              if (!copy || docRef.current !== doc) throw new Error("The document changed. Try again.");
+              return copy.bytes;
             }} apply={async (bytes, change) => docRef.current === doc && !!await openBytes(doc.name, bytes, undefined, opening.current!.signal, undefined, { doc, change })} />}
           {doc && <div className="page-text-status" role="status">{textStatus}</div>}
 
@@ -1620,7 +1655,7 @@ export default function App({ tabs, tabKey, upgradeNotes }: { tabs: DocumentTabs
         onClose={() => setSigning(false)} onApprove={async (signature, bounds, allPages) => {
           const placements = await signaturePlacements(doc.pdf, page, signature, bounds, allPages);
           await placeSignatures(viewerRef.current!, doc.pdf, signature, placements);
-          setDirty(true); setSignatureDismissed(true);
+          markDirty(); setSignatureDismissed(true);
           flash(allPages ? `Signature added to all ${placements.length} pages. Save a copy to export.` : keys("Signature added. Ctrl+Z to undo; Save copy to export."));
         }} />}
       {doc && !contentEditing && !signing && signatureTargets.length > 0 && !signatureDismissed && <div className="signature-suggestion" role="status">

@@ -231,7 +231,7 @@ async function captureDownload(app, file) {
   }, file);
 }
 
-async function checkPenDrawing(app, page, folder) {
+async function checkPenDrawing(app, page, folder, shots) {
   const blank = testPdf(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 480 320] /Resources << >> >>"]);
   await app.evaluate(({ BrowserWindow }, pdf) => BrowserWindow.getAllWindows()[0].webContents.send(
@@ -242,24 +242,48 @@ async function checkPenDrawing(app, page, folder) {
   const layer = page.locator(".page .annotationEditorLayer.inkEditing");
   await layer.waitFor();
   assert.equal(await width.inputValue(), "1");
-  const box = await layer.boundingBox();
-  const x = box.x + box.width * 0.2;
+  const zoom = page.getByTitle("Zoom", { exact: true });
   for (const [index, name] of ["Thin", "Medium", "Thick"].entries()) {
     await width.selectOption({ label: name });
+    if (name === "Thick") {
+      await zoom.click();
+      await page.getByRole("menuitem", { name: "Fit width" }).click();
+      await layer.waitFor();
+    }
+    const box = await layer.boundingBox();
+    const x = box.x + box.width * 0.2;
     const y = box.y + box.height * (0.3 + index * 0.15);
     await page.mouse.move(x, y);
     await page.mouse.down();
     await page.mouse.move(x + 25, y - 10);
     await page.mouse.move(x + 50, y + 10);
     await page.mouse.move(x + 100, y);
+    const initialZoom = await zoom.innerText();
+    if (name === "Thick") {
+      // Keep the pen down through the sidebar's delayed automatic refit.
+      await page.keyboard.press("ControlOrMeta+\\");
+      await page.waitForTimeout(450);
+    }
+    const heldZoom = await zoom.innerText();
+    const releaseBox = await layer.boundingBox();
     await page.mouse.up();
+    assert.ok(releaseBox, "the ink layer was hidden at pointer release");
     // An older ink fitter showed the tip while drawing, then pulled it halfway back on release.
     const end = await page.locator(".page svg.draw").last().evaluate(svg => {
       const path = svg.querySelector("path");
-      const p = path.getPointAtLength(path.getTotalLength()).matrixTransform(svg.getScreenCTM());
-      return { x: p.x, y: p.y };
+      const tip = path.getPointAtLength(path.getTotalLength());
+      const bounds = svg.viewBox.baseVal;
+      return { x: (tip.x - bounds.x) / bounds.width, y: (tip.y - bounds.y) / bounds.height };
     });
-    assert.ok(Math.hypot(end.x - x - 100, end.y - y) < 4, `${name} pen ended away from the release point`);
+    await page.screenshot({ path: path.join(shots, `pen-release-${name.toLowerCase()}.png`) });
+    const dx = releaseBox.x + end.x * releaseBox.width - (x + 100);
+    const dy = releaseBox.y + end.y * releaseBox.height - y;
+    assert.ok(Math.hypot(dx, dy) < 4, `${name} pen ended away from the release point by (${dx}, ${dy})`);
+    if (name === "Thick") {
+      assert.equal(heldZoom, initialZoom, "automatic fit resized the page during a pen stroke");
+      await page.waitForFunction(previous => document.querySelector(".zoom-value").textContent !== previous, initialZoom);
+      await page.getByRole("button", { name: /Toggle sidebar/ }).click();
+    }
   }
   const tool = page.getByRole("combobox", { name: "Drawing tool" });
   await tool.selectOption("Rectangle");
@@ -446,6 +470,80 @@ export function linkHistoryPdf() {
   ]);
 }
 
+async function checkPageExport(app, page, folder, shots) {
+  await app.evaluate(({ BrowserWindow }, pdf) => BrowserWindow.getAllWindows()[0].webContents.send(
+    "folio:open-file", { name: "Destinations.pdf", data: Buffer.from(pdf) }), linkHistoryPdf() + "\n% page export");
+  await page.window.waitForFunction(() => document.title.startsWith("Destinations.pdf"));
+  const toggle = page.getByRole("button", { name: /Toggle sidebar/ });
+  if (await toggle.getAttribute("aria-pressed") !== "true") await toggle.click();
+  await page.getByRole("tab", { name: "Pages", exact: true }).click();
+  const sidebar = page.locator("aside.sidebar");
+  const thumb = n => sidebar.getByRole("button", { name: "Page " + n, exact: true });
+  const picked = () => sidebar.locator('.thumb[aria-pressed="true"]').evaluateAll(els => els.map(el => Number(el.dataset.page)));
+  const modifier = process.platform === "darwin" ? "Meta" : "Control";
+  await thumb(1).waitFor();
+  assert.equal(await sidebar.getByRole("button", { name: /export|extract/i }).count(), 0);
+  await sidebar.screenshot({ path: path.join(shots, "export-pages-before.png") });
+  await thumb(3).click();
+  await thumb(1).click({ modifiers: ["Shift"] });
+  assert.deepEqual(await picked(), [1, 2, 3]);
+  await thumb(2).click({ modifiers: [modifier] });
+  assert.deepEqual(await picked(), [1, 3]);
+  const action = page.getByRole("menuitem", { name: "Export 2 selected pages…" });
+  await thumb(1).click({ button: "right" });
+  await action.waitFor();
+  await page.keyboard.press("Escape");
+  assert.ok(await thumb(1).evaluate(el => el === document.activeElement));
+  assert.deepEqual(await picked(), [1, 3]);
+
+  // Right-clicking a different thumbnail targets just that page. An empty selection stays empty.
+  await thumb(2).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Export this page…" }).waitFor();
+  await page.keyboard.press("Escape");
+  await thumb(2).click({ modifiers: [modifier] });
+  assert.deepEqual(await picked(), []);
+  await thumb(3).click({ modifiers: [modifier] });
+  await thumb(1).click({ modifiers: [modifier] });
+  assert.deepEqual(await picked(), [1, 3]);
+  await thumb(1).press("Shift+F10");
+  await action.waitFor();
+  const panel = await sidebar.boundingBox(), popup = await action.boundingBox();
+  await page.window.screenshot({ path: path.join(shots, "export-pages-menu.png"), clip: {
+    x: panel.x, y: panel.y, width: Math.max(panel.width, popup.x + popup.width + 10 - panel.x), height: panel.height,
+  } });
+  const file = path.join(folder, "Selected pages.pdf");
+  await captureDownload(app, file);
+  await action.click();
+  assert.equal(await app.evaluate(() => globalThis.folioReordered), "completed");
+  const result = await page.evaluate(async bytes => {
+    const task = pdfjsLib.getDocument({ data: Uint8Array.from(bytes) });
+    try {
+      const pdf = await task.promise;
+      const destination = async dest => {
+        if (typeof dest === "string") dest = await pdf.getDestination(dest);
+        if (!dest) return null;
+        return typeof dest[0] === "number" ? dest[0] : await pdf.getPageIndex(dest[0]);
+      };
+      const links = await (await pdf.getPage(1)).getAnnotations();
+      const linkAt = x => links.find(link => link.rect[0] === x && link.rect[1] === 1000);
+      return { count: pdf.numPages, retained: await destination(linkAt(200)?.dest),
+        omitted: await destination(linkAt(40)?.dest), outline: await destination((await pdf.getOutline())[0].dest),
+        last: (await (await pdf.getPage(2)).getAnnotations()).some(link => link.action === "GoBack") };
+    } finally { await task.destroy(); }
+  }, Array.from(readFileSync(file)));
+  assert.deepEqual(result, { count: 2, retained: 1, omitted: null, outline: 1, last: true });
+  for (const n of [1, 3]) await sidebar.getByRole("button", { name: "Bookmark page " + n, exact: true }).click();
+  await sidebar.getByRole("button", { name: "Bookmarked", exact: true }).click();
+  await thumb(1).click();
+  await thumb(3).click({ modifiers: ["Shift"] });
+  assert.deepEqual(await picked(), [1, 3], "a filtered range can only export visible bookmarks");
+  await page.getByRole("tab", { name: "Outline", exact: true }).click();
+  assert.equal(await page.getByRole("menuitem").count(), 0);
+  await page.getByRole("button", { name: "Close Destinations.pdf", exact: true }).click();
+  await page.getByRole("tab", { name: "Destinations.pdf", exact: true }).waitFor({ state: "detached" });
+  console.log("ok  selected pages export in document order with remapped links and outline destinations");
+}
+
 async function checkLinkHistory(app, page, shots) {
   const viewport = await page.window.evaluate(() => ({ width: innerWidth, height: innerHeight }));
   await page.window.setViewportSize({ width: 1000, height: 800 });
@@ -614,14 +712,119 @@ export async function checkReaderTools(app, page, folder, shots) {
   await copyResponse.click();
   await page.getByRole("button", { name: "Copy failed" }).waitFor();
   await page.evaluate(() => { delete navigator.clipboard.writeText; });
+  const newConversation = page.getByRole("button", { name: "New conversation", exact: true });
+  const composer = page.locator(".composer textarea");
+  const confirmation = page.getByRole("dialog", { name: "Start a new conversation?" });
+  const savedAnswer = () => page.evaluate(answer => new Promise((resolve, reject) => {
+    const request = indexedDB.open("folio");
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result, rows = db.transaction("ai").objectStore("ai").getAll();
+      rows.onsuccess = () => { db.close(); resolve(rows.result.some(row => row.messages.some(m => m.content === answer))); };
+      rows.onerror = () => { db.close(); reject(rows.error); };
+    };
+  }), answer);
+  assert.equal(await savedAnswer(), true);
+  await composer.fill("Keep this draft");
+  await page.screenshot({ path: path.join(shots, "before-new-conversation.png") });
+  await newConversation.click();
+  await confirmation.getByText("The current conversation for this document will be deleted. This cannot be undone.").waitFor();
+  await page.locator(".modal-backdrop").evaluate(el => Promise.all(el.getAnimations({ subtree: true }).map(animation => animation.finished)));
+  await page.screenshot({ path: path.join(shots, "after-new-conversation.png") });
+  assert.equal(await confirmation.getByRole("button", { name: "Cancel", exact: true }).evaluate(el => el === document.activeElement), true);
+  // The modal keeps keyboard focus inside it and never uses Enter to choose deletion by default.
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(await confirmation.getByRole("button", { name: "Delete conversation" }).evaluate(el => el === document.activeElement), true);
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter");
+  await confirmation.waitFor({ state: "detached" });
+  assert.equal(await newConversation.evaluate(el => el === document.activeElement), true);
+  assert.equal(await savedAnswer(), true);
+  for (const dismiss of ["Escape", "Close", "Backdrop"]) {
+    await newConversation.click();
+    await confirmation.waitFor();
+    if (dismiss === "Escape") await page.keyboard.press("Escape");
+    else if (dismiss === "Close") await confirmation.getByRole("button", { name: "Close", exact: true }).click();
+    else await page.locator(".modal-backdrop").click({ position: { x: 3, y: 3 } });
+    await confirmation.waitFor({ state: "detached" });
+    await copyResponse.waitFor();
+    assert.equal(await savedAnswer(), true);
+    assert.equal(await composer.inputValue(), "Keep this draft");
+  }
+  await page.getByRole("button", { name: "Close Ask AI" }).click();
+  await page.getByRole("button", { name: "Ask AI", exact: true }).click();
+  await copyResponse.waitFor();
+  const viewport = await page.window.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+  await page.window.setViewportSize({ width: 420, height: 800 });
+  await page.window.waitForFunction(() => innerWidth <= 420);
+  const theme = await page.evaluate(() => {
+    const theme = document.documentElement.dataset.theme;
+    document.documentElement.dataset.theme = "light";
+    return theme;
+  });
+  await newConversation.click();
+  await confirmation.waitFor();
+  await page.locator(".modal-backdrop").evaluate(el => Promise.all(el.getAnimations({ subtree: true }).map(animation => animation.finished)));
+  const box = await confirmation.boundingBox();
+  const width = await page.window.evaluate(() => innerWidth);
+  assert.ok(box && box.x >= 0 && box.x + box.width <= width, `the confirmation fits a narrow window: ${JSON.stringify({ width, box })}`);
+  for (const name of [/^Search \(/, /^Ask AI$/]) {
+    const covered = await page.locator(".topbar").getByRole("button", { name }).evaluate(button => {
+      const box = button.getBoundingClientRect();
+      return !!document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)?.closest(".modal-backdrop");
+    });
+    assert.equal(covered, true, `the confirmation backdrop covers the narrow-window toolbar: ${name}`);
+  }
+  await page.screenshot({ path: path.join(shots, "new-conversation-narrow-light.png") });
+  const search = page.locator(".topbar").getByRole("button", { name: /^Search \(/ });
+  const searchBox = await search.boundingBox();
+  await page.mouse.click(searchBox.x + searchBox.width / 2, searchBox.y + searchBox.height / 2);
+  await confirmation.waitFor({ state: "detached" });
+  assert.equal(await search.getAttribute("aria-pressed"), "false");
+  assert.equal(await newConversation.evaluate(el => el === document.activeElement), true);
+  assert.equal(await savedAnswer(), true);
+  await newConversation.click();
+  await confirmation.waitFor();
+  await confirmation.getByRole("button", { name: "Delete conversation" }).click();
+  await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+  await page.window.setViewportSize(viewport);
+  await copyResponse.waitFor({ state: "detached" });
+  for (let i = 0; i < 100 && await savedAnswer(); i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(await savedAnswer(), false);
+  assert.equal(await newConversation.isDisabled(), true);
+  await page.getByRole("button", { name: "Close Ask AI" }).click();
+  await page.getByRole("button", { name: "Ask AI", exact: true }).click();
+  await page.getByRole("button", { name: "Summarize this document" }).waitFor();
+  assert.equal(await copyResponse.count(), 0);
+  console.log("ok  cancel, Escape, close and backdrop preserve chat; confirmed deletion clears saved history");
   await page.getByRole("button", { name: "Close Ask AI" }).click();
   console.log("ok  Copy response copies the original Markdown and reports a refused write");
 
   const sidebar = page.getByRole("button", { name: /Toggle sidebar/ });
   if (await sidebar.getAttribute("aria-pressed") !== "true") await sidebar.click();
+  await page.getByRole("tab", { name: "Pages", exact: true }).click();
+  const thumb = n => page.locator(`.thumb[data-page="${n}"]`);
+  await thumb(1).click();
+  await thumb(4).click({ modifiers: [process.platform === "darwin" ? "Meta" : "Control"] });
+  await thumb(1).click({ button: "right" });
+  const selectedSample = path.join(folder, "selected-sample.pdf");
+  await captureDownload(app, selectedSample);
+  await page.getByRole("menuitem", { name: "Export 2 selected pages…" }).click();
+  assert.equal(await app.evaluate(() => globalThis.folioReordered), "completed");
+  const marks = await page.evaluate(async bytes => {
+    const task = pdfjsLib.getDocument({ data: Uint8Array.from(bytes) });
+    try {
+      const pdf = await task.promise;
+      return await Promise.all(Array.from({ length: pdf.numPages }, async (_, n) =>
+        (await (await pdf.getPage(n + 1)).getAnnotations()).map(a => a.subtype)));
+    } finally { await task.destroy(); }
+  }, Array.from(readFileSync(selectedSample)));
+  assert.equal(marks.length, 2);
+  assert.ok(marks[0].includes("Highlight") && marks[0].includes("FreeText") && marks[1].includes("Highlight"));
   await page.getByRole("tab", { name: "Outline" }).click();
   await page.getByRole("button", { name: "Reorder pages" }).click();
-  const thumb = n => page.locator(`.thumb[data-page="${n}"]`);
   await thumb(1).dragTo(thumb(2));
   assert.equal(await thumb(1).getAttribute("aria-label"), "Page 1, position 2");
   await page.getByLabel("Move page 1 to").fill("3");
@@ -672,6 +875,19 @@ export async function checkReaderTools(app, page, folder, shots) {
   await documents.getByRole("tab", { name: "Form.pdf", exact: true }).click();
   assert.equal(await field.inputValue(), "A filled field");
   await page.getByRole("tab", { name: "Pages" }).click();
+  await page.getByRole("button", { name: "Page 1", exact: true }).click({ button: "right" });
+  const selectedForm = path.join(folder, "selected-form.pdf");
+  await captureDownload(app, selectedForm);
+  await page.getByRole("menuitem", { name: "Export this page…" }).click();
+  assert.equal(await app.evaluate(() => globalThis.folioReordered), "completed");
+  assert.equal(await page.evaluate(async bytes => {
+    const task = pdfjsLib.getDocument({ data: Uint8Array.from(bytes) });
+    try {
+      const pdf = await task.promise;
+      return pdf.numPages === 1 && (await (await pdf.getPage(1)).getAnnotations()).find(a => a.fieldName === "Name")?.fieldValue;
+    } finally { await task.destroy(); }
+  }, Array.from(readFileSync(selectedForm))), "A filled field");
+  await documents.getByRole("button", { name: "Close Form.pdf, unsaved changes" }).waitFor();
   await page.getByRole("button", { name: "Reorder pages" }).click();
   await page.getByLabel("Move page 1 to").fill("2");
   await page.getByRole("button", { name: "Move", exact: true }).click();
@@ -680,11 +896,13 @@ export async function checkReaderTools(app, page, folder, shots) {
   await openCopy.click();
   assert.equal(await app.evaluate(() => globalThis.folioReordered), "completed");
   await page.window.waitForFunction(() => document.title.startsWith("Form (reordered).pdf"));
+  await documents.getByRole("button", { name: "Close Form.pdf", exact: true }).waitFor();
   await page.getByTitle("Next page").click();
   assert.equal(await page.locator('.page[data-page-number="2"] .textWidgetAnnotation input').inputValue(), "A filled field");
   console.log("ok  the normal Save shortcut and Open reordered copy preserve filled form fields");
   await checkScanSelection(app, page);
   await checkContentEditing(app, page, folder, shots);
   await checkLinkHistory(app, page, shots);
-  await checkPenDrawing(app, page, folder);
+  await checkPageExport(app, page, folder, shots);
+  await checkPenDrawing(app, page, folder, shots);
 }
